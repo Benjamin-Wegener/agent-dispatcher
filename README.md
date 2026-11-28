@@ -51,7 +51,13 @@ task is done, or get stuck silently. agent-dispatcher fixes this with a few hard
   coordinator would. Agents and humans can message each other directly.
 - **A council before the third try.** After two rejections a task is not handed to a lone worker again. Up to three
   agents first discuss it, in words only (no code): each writes its own analysis, then they read each other and agree on one
-  plan. The next worker gets that plan, reviewers hold the submission against it.
+  plan. The next worker gets that plan, reviewers hold the submission against it. Tasks marked big
+  (`"big": true` or `big NAME`) get their council before the first attempt.
+- **No code without a test.** Optional: with `code_patterns` and `test_patterns` set, `submit` refuses a
+  change to code that comes without a test change, unless the commit explains `NO-TEST: <reason>`.
+- **Live test logs.** Long merge tests stream into `live/` next to the state: one file per test command
+  plus `live/LIVE.log` with progress lines and a heartbeat every 30 seconds, so you can watch a
+  20-minute gate instead of waiting blind.
 - **The backlog grows itself.** Idle agents propose missing tasks; the majority of active agents votes.
   Accepted proposals become normal tasks with the same review and test gate. You can drop any proposal.
 
@@ -115,6 +121,9 @@ The main checkout (`repo`) must be clean and on the `main` branch: `accept` fast
 | `min_yes` | 2 | yes votes a proposal needs (all other active agents if fewer are active) |
 | `council_after` | 2 | rejections after which a council meets before the next attempt (`0` turns councils off) |
 | `council_size` | 3 | seats in a council (fewer if fewer agents are active) |
+| `live` | `short` | test progress in `live/`: `short` (only summary lines such as `=== ...`, `ok ...`, `FAIL ...`, `TIMEOUT`, `12/80 ` in `LIVE.log`), `full` (every line), `off` |
+| `code_patterns` | `[]` | glob patterns of code files that need a test change ... |
+| `test_patterns` | `[]` | ... matching one of these (both must be set; commit text `NO-TEST: <20+ chars>` overrides) |
 
 `tasks.json`:
 
@@ -123,7 +132,8 @@ The main checkout (`repo`) must be clean and on the `main` branch: `accept` fast
   "parser-speed": {
     "needs": ["parser-errors"],
     "files": ["src/parser/*", "bench/*"],
-    "brief": "Make the parser 2x faster on bench/large.txt without changing behaviour..."
+    "brief": "Make the parser 2x faster on bench/large.txt without changing behaviour...",
+    "big": false
   }
 }
 ```
@@ -150,6 +160,7 @@ ticket for a capable stranger: what is wrong, what done looks like, how it is te
 | `propose ID name 'a/*,b/*' 'brief' ['need1,need2']` | agent | propose a new task, decided by majority vote |
 | `vote ID NR yes\|no 'reason'` | agent | vote on proposal NR |
 | `drop NR 'reason'` | you | drop a proposal (also an accepted one nobody started) |
+| `big NAME [yes\|no]` | you | mark a task big: a council meets before its first attempt |
 | `message FROM TO 'text'` | anyone | direct message; FROM/TO is an agent ID or `human`, delivered on the next command |
 | `post` | you | show new messages to the human |
 | `report [hours]` | anyone | status report with summarising instructions |
@@ -171,7 +182,7 @@ them in version control.
 
 ## Councils
 
-When a task has been rejected `council_after` times, `next` opens a council instead of handing it to a worker. Agents that
+When a task has been rejected `council_after` times (or is marked big and has not been tried yet), `next` opens a council instead of handing it to a worker. Agents that
 would otherwise get the task take a seat (up to `council_size`, never more than the active agents). A council is advice
 only: no worktree, no code, no commit.
 

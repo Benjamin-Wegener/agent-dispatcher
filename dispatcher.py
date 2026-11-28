@@ -9,7 +9,7 @@ Every agent, whatever harness or model it runs in, only gets one instruction:
 Local only: it never pushes. Merges happen only through `accept`, after the
 configured tests pass on the merged tree.
 """
-import contextlib, fcntl, fnmatch, json, os, re, secrets, signal, subprocess, sys, tempfile, time
+import contextlib, fcntl, fnmatch, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +40,9 @@ def load_config():
     c.setdefault('min_yes', 2)
     c.setdefault('council_after', 2)
     c.setdefault('council_size', 3)
+    c.setdefault('live', 'short')        # short | full | off: progress of long test runs
+    c.setdefault('code_patterns', [])    # changed files that need a test ...
+    c.setdefault('test_patterns', [])    # ... among these, unless the commit says NO-TEST: <reason>
     c.setdefault('command', f'python3 -I {HERE / "dispatcher.py"}')
     return c
 
@@ -316,6 +319,23 @@ def check_files(k, commit):
         raise Error('files not allowed: ' + ', '.join(foreign))
 
 
+def check_tests(k, commit):
+    """Cheap check before review: code changed but no test changed, while the
+    task may touch tests. Opt-in through code_patterns/test_patterns."""
+    if not C['code_patterns'] or not C['test_patterns']:
+        return
+    names = git('diff', '--name-only', '--no-renames', f'{MAIN}...{commit}').splitlines()
+    code = [n for n in names if any(fnmatch.fnmatch(n, m) for m in C['code_patterns'])]
+    tests = [n for n in names if any(fnmatch.fnmatch(n, m) for m in C['test_patterns'])]
+    may_test = any(any(fnmatch.fnmatch(t, m) or fnmatch.fnmatch(m, t) for t in C['test_patterns'])
+                   for m in TASKS[k]['files'])
+    if code and may_test and not tests:
+        if not re.search(r'NO-TEST:\s*\S.{19,}', git('log', '--format=%B', f'{MAIN}..{commit}')):
+            raise Error('code without a test: you changed ' + ', '.join(code[:4]) + ' but no test. Write a test with '
+                        'hand-derived expected values that is red without your change and green with it, and put both '
+                        "runs in your report. If no sensible test exists, say why in the commit: 'NO-TEST: <reason, 20+ chars>'.")
+
+
 def submit(who):
     with state() as s:
         k, t = need(s, who, 'work')
@@ -323,6 +343,7 @@ def submit(who):
             raise Error('commit everything first, do not leave test output lying around')
         c = git('rev-parse', 'HEAD', where=t['dir'])
         check_files(k, c)
+        check_tests(k, c)
         t.update(status='ready', commit=c, author=who)
         log(f'READY {c[:9]} {k} from {who} ({name_of(s, who)})')
     print(f'SUBMITTED. Now: next {who}')
@@ -358,6 +379,71 @@ def conflict(who, files):
     print(f'CONFLICT, sent back without a rejection. Now: next {who}')
 
 
+LIVE_DIR = C['state_dir'] / 'live'
+LIVE_MARKS = re.compile(r'^(===|ok\b|ok:|FAIL|BUILD|TIMEOUT|ABORT|\d+/\d+ |.*: done$)', re.I)
+
+
+def live(text, source='dispatcher'):
+    """One progress line on stderr and in live/LIVE.log (tail -f it)."""
+    if C['live'] == 'off':
+        return
+    line = f"{time.strftime('%H:%M:%S')} {source}: {text}"
+    try:
+        LIVE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LIVE_DIR / 'LIVE.log', 'a') as f:
+            f.write(line + '\n')
+    except OSError:
+        pass
+    print(line, file=sys.stderr, flush=True)
+
+
+def run_one(cmd, cwd, env):
+    """Run one test command. Every line goes to live/run-<name>.log; marked
+    lines (or all, with live=full) and a heartbeat every 30 s to LIVE.log, so
+    a long run is never silent. Returns (ok, last output)."""
+    mark = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{cwd.name}-{cmd}')[:80]
+    p = subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, text=True, errors='replace', bufsize=1,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    tail, seen = [''], dict(lines=0, last='')
+    run_log = None
+    if C['live'] != 'off':
+        try:
+            LIVE_DIR.mkdir(parents=True, exist_ok=True)
+            run_log = open(LIVE_DIR / f'run-{mark}.log', 'w')
+        except OSError:
+            run_log = None
+
+    def read():
+        for line in p.stdout:
+            line = line.rstrip('\n')
+            seen['lines'] += 1
+            seen['last'] = line[:120]
+            tail[0] = (tail[0] + line + '\n')[-6000:]
+            if run_log:
+                run_log.write(line + '\n')
+                run_log.flush()
+            if C['live'] == 'full' or (C['live'] != 'off' and LIVE_MARKS.search(line)):
+                live(line[:200], mark)
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    start = time.time()
+    live('start', mark)
+    while reader.is_alive():
+        reader.join(30)
+        if reader.is_alive():
+            if time.time() - start > C['test_timeout']:
+                os.killpg(p.pid, signal.SIGKILL)
+                reader.join(5)
+                live(f"time limit {C['test_timeout']} s, stopped", mark)
+                return False, f"time limit {C['test_timeout']} s: {cmd}"
+            live(f"running for {int((time.time() - start) / 60)} min, {seen['lines']} lines, last: {seen['last']}", mark)
+    p.wait()
+    if run_log:
+        run_log.close()
+    live(f'done, exit code {p.returncode}, {int(time.time() - start)} s', mark)
+    return p.returncode == 0, tail[0][-1500:]
+
+
 def run_tests(w):
     env = dict(os.environ)
     env.update({k: os.path.expanduser(str(v)) for k, v in C['env'].items()})
@@ -366,16 +452,10 @@ def run_tests(w):
         cwd = Path(w) / t.get('cwd', '.')
         if t.get('optional') and not cwd.exists():
             continue
-        p = subprocess.Popen(t['run'], shell=True, cwd=cwd, env=env, text=True, errors='replace',
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            out = p.communicate(timeout=C['test_timeout'])[0]
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            return False, f"time limit {C['test_timeout']} s: {t['run']}"
-        if p.returncode:
-            return False, out[-1500:]
-    return True, out[-1500:]
+        ok, out = run_one(t['run'], cwd, env)
+        if not ok:
+            return False, out
+    return True, out
 
 
 def accept(who, rnd='1'):
@@ -449,7 +529,10 @@ def active_count(s):
 
 def council_needed(s, k, t):
     after = C['council_after']
-    if not after or t.get('plan') or t.get('rejected', 0) < after:
+    if t.get('plan'):
+        return False
+    big = TASKS.get(k, {}).get('big') or t.get('big')
+    if not big and (not after or t.get('rejected', 0) < after):
         return False
     return t.get('council') is not None or active_count(s) >= 2
 
@@ -979,7 +1062,18 @@ def status():
                 print(f"  {w}  {names.get(w, '(no name reported)')}")
 
 
-COMMANDS = dict(council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
+def big(name='', value='yes'):
+    """Coordinator: mark a task as big (council before the first attempt), or 'no' to undo."""
+    if name not in TASKS:
+        raise Error('usage: big TASK [yes|no]')
+    with state() as s:
+        t = s['tasks'][name]
+        t['big'] = value != 'no'
+        log(f"{name} {'marked big (council before the first attempt)' if t['big'] else 'no longer big'}")
+    print('ok')
+
+
+COMMANDS = dict(big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
                 name=set_name, ask=ask, answer=answer, answers=read_answers,
                 propose=propose, vote=vote, drop=drop,
                 message=message, post=post, done=done_talk, help=ask, report=report, history=history, roadmap=roadmap)
