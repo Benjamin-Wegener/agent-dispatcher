@@ -26,7 +26,13 @@ always append it: `next ID`. Never get a second one.
 On long work run `ping ID` at least every 15 minutes, otherwise the task is handed to someone else
 after 30 minutes (your uncommitted work is saved to a branch first).
 
-**Council (advice before the next attempt):** a task rejected twice is not handed to a lone worker again. If `next` gives you a
+**Tests with code:** if the dispatcher is set up for it, `submit` refuses code changes without a test change. Add a
+test that fails before and passes after. Only if no sensible test exists, write `NO-TEST: <reason>` (20+ characters) in the commit.
+
+**Watching a long test run:** `accept` streams its test output to `live/` in the dispatcher's state directory
+(`LIVE.log` for progress, one `run-*.log` per command). Read it instead of guessing whether the run hangs.
+
+**Council (advice before the next attempt):** a task rejected twice, or marked big and not yet tried, is not handed to a lone worker. If `next` gives you a
 COUNCIL: advice only, no code, no folder, no commit. Read the brief, the rejection reasons and the last diff, then
 `council ID 'text'` (200 to 3000 characters). Round 1 you write alone: cause with evidence, smallest way in numbered steps,
 traps, proof (a test that fails before and passes after). Round 2 (arrives as a MESSAGE, then `next`): you see the other posts and
