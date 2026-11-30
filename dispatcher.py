@@ -9,7 +9,7 @@ Every agent, whatever harness or model it runs in, only gets one instruction:
 Local only: it never pushes. Merges happen only through `accept`, after the
 configured tests pass on the merged tree.
 """
-import contextlib, fcntl, fnmatch, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
+import contextlib, fcntl, fnmatch, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -28,7 +28,12 @@ def load_config():
     c['tasks'] = (base / os.path.expanduser(c.get('tasks', 'tasks.json'))).resolve()
     c['roadmap'] = (base / os.path.expanduser(c.get('roadmap', 'ROADMAP.md'))).resolve()
     c.setdefault('main', 'main')
-    c.setdefault('lease_seconds', 1800)
+    c.setdefault('lease_seconds', 2700)
+    c.setdefault('ask_seconds', 900)           # time to answer before a silent agent loses its task
+    c.setdefault('max_silent_seconds', 10800)  # after this, running processes no longer count
+    c.setdefault('max_extension_minutes', 180)
+    c.setdefault('watchdog_cleanup', True)     # watchdog stops leftover runs in outdated task folders
+    c.setdefault('cleanup_grace_seconds', 600)
     c.setdefault('wait_seconds', 90)
     c.setdefault('max_agents', 12)
     c.setdefault('max_rejections', 4)
@@ -102,7 +107,7 @@ def state():
         for k, t in s['tasks'].items():
             if t['status'] == 'work' and time.time() - s['agents'].get(t['who'], 0) > LEASE - 120:
                 s['agents'][t['who']] = max(s['agents'].get(t['who'], 0), last_edit(t['dir']))
-            if t['status'] in ('work', 'review') and time.time() - s['agents'].get(t['who'], 0) > LEASE:
+            if t['status'] in ('work', 'review') and not still_working(s, k, t):
                 if t['status'] == 'work':
                     hand_over(k, t)
                 t['status'] = 'open' if t['status'] == 'work' else 'ready'
@@ -111,6 +116,158 @@ def state():
         tmp = C['state_dir'] / 'state.tmp'
         tmp.write_text(json.dumps(s, indent=1))
         os.replace(tmp, p)
+
+
+def cwds():
+    """{pid: working directory} of all visible processes (/proc on Linux, lsof elsewhere)."""
+    d = {}
+    if os.path.isdir('/proc/self'):
+        for n in os.listdir('/proc'):
+            if n.isdigit():
+                with contextlib.suppress(OSError):
+                    d[int(n)] = os.readlink(f'/proc/{n}/cwd')
+        return d
+    r = subprocess.run([shutil.which('lsof') or '/usr/sbin/lsof', '-d', 'cwd', '-Fpn'], capture_output=True, text=True, timeout=30)
+    pid = None
+    for line in r.stdout.splitlines():
+        if line.startswith('p'):
+            pid = int(line[1:])
+        elif line.startswith('n') and pid:
+            d[pid] = line[1:]
+    return d
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def busy(folder):
+    """Is a process still working in this folder? If it cannot be checked: yes."""
+    try:
+        o = os.path.realpath(folder)
+        return any(inside(c, o) for c in cwds().values())
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+
+
+def still_working(s, k, t):
+    """Checked before a task is taken away: a promise by the agent, processes still running in its
+    folder, otherwise ask first and wait ask_seconds for an answer."""
+    w, now = t['who'], time.time()
+    seen = s['agents'].get(w, 0)
+    if now - seen <= LEASE or now < s.get('promised', {}).get(w, 0):
+        return True
+    if now - seen < C['max_silent_seconds']:
+        where = t.get('dir') if t['status'] == 'work' else t.get('review_dir')
+        checks = s.setdefault('process_checks', {})
+        last = checks.get(w)
+        if not last or now - last[0] > 120 or last[2] != where:
+            running = bool(where) and busy(where)
+            if running and (not last or not last[1] or last[2] != where):
+                log(f'{k}: {w} is silent but processes run in its folder, lease extended')
+            last = checks[w] = [now, running, where]
+        if last[1]:
+            s.get('asked', {}).pop(w, None)
+            return True
+    asked = s.setdefault('asked', {})
+    if asked.get(w, 0) <= seen:
+        asked[w] = now
+        _notify(s, 'human', w, f"Automatic check: are you still working on {k}? Answer within {C['ask_seconds'] // 60} min with: "
+                               f"{CMD} time {w} MINUTES 'what is running' (up to {C['max_extension_minutes']}). "
+                               'Otherwise the task is handed to another agent.')
+        log(f"{k}: {w} is silent, asked, {C['ask_seconds'] // 60} min to answer")
+    return now - asked[w] < C['ask_seconds']
+
+
+def extend(who, minutes='', *reason):
+    """An agent says how long it needs without reporting."""
+    if not minutes.isdigit() or not int(minutes):
+        raise Error("usage: time ID MINUTES 'what is running'")
+    m = min(int(minutes), C['max_extension_minutes'])
+    with state() as s:
+        heartbeat(s, who)
+        k = next((k for k, t in s['tasks'].items() if t.get('who') == who and t['status'] in ('work', 'review')), None)
+        if not k:
+            raise Error(f'{who} has no task; run: next {who}')
+        s.setdefault('promised', {})[who] = time.time() + m * 60
+        s.get('asked', {}).pop(who, None)
+    log(f"{k}: {who} gets {m} min: {' '.join(reason)[:150]}")
+    print(f'ok, {k} stays with you for at least {m} min.')
+
+
+RUN_NAMES = ('xargs', 'perl', 'make', 'sleep', 'cargo', 'go', 'ninja', 'cmake', 'ctest', 'pytest', 'cc', 'gcc', 'g++')
+SHELLS = ('sh', 'bash', 'zsh', 'dash')
+
+
+def is_run(command, folder):
+    """Only test, measurement and build runs; never app bundles or shells without a script or -c."""
+    parts = command.split()
+    if not parts or '.app/' in command:
+        return False
+    name = os.path.basename(parts[0]).lstrip('-')
+    if name in SHELLS:
+        return any(not a.startswith('-') or (not a.startswith('--') and 'c' in a) for a in parts[1:])
+    if parts[0].startswith(folder + os.sep) or name.startswith(('test_', 'clang')):
+        return True
+    if name.lower().startswith('python'):
+        return folder in command
+    return name in RUN_NAMES
+
+
+def process_table():
+    r = subprocess.run(['ps', '-axo', 'pid=,ppid=,command='], capture_output=True, text=True, timeout=20)
+    d = {}
+    for line in r.stdout.splitlines():
+        a = line.split(None, 2)
+        if len(a) == 3:
+            d[int(a[0])] = (int(a[1]), a[2])
+    return d
+
+
+def cleanup(s):
+    """Stop runs left over in task folders that nobody owns any more. Only folders this dispatcher created."""
+    current = set()
+    for t in s['tasks'].values():
+        if t['status'] in ('work', 'ready') and t.get('dir'):
+            current.add(os.path.realpath(t['dir']))
+        if t['status'] == 'review' and t.get('review_dir'):
+            current.add(os.path.realpath(t['review_dir']))
+    stale = [f for f in (os.path.realpath(f) for f in s.get('folders', [])) if f not in current]
+    here, now = {}, time.time()
+    if stale:
+        for pid, c in cwds().items():
+            for f in stale:
+                if inside(c, f):
+                    here.setdefault(f, []).append(pid)
+    old = s.get('stale', {})
+    s['stale'] = {f: old.get(f, now) for f in here}
+    table = process_table() if here else {}
+    for f, pids in here.items():
+        if now - s['stale'][f] < C['cleanup_grace_seconds']:
+            continue
+        targets = {p for p in pids if p in table and p != os.getpid() and is_run(table[p][1], f)}
+        while True:  # their children belong to the run
+            more = {p for p, (parent, _) in table.items() if parent in targets} - targets
+            if not more:
+                break
+            targets |= more
+        n = 0
+        for p in targets:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(p, signal.SIGTERM)
+                n += 1
+        if n:
+            log(f'WATCHDOG: stopped {n} processes in the outdated folder {Path(f).name}')
+
+
+def watchdog():
+    """Run every few minutes by cron or launchd: leases are checked even when no agent calls."""
+    if (C['state_dir'] / 'STOP').exists():
+        return
+    with state() as s:
+        if C['watchdog_cleanup']:
+            cleanup(s)
+        s['watchdog'] = time.time()
 
 
 def last_edit(where):
@@ -214,6 +371,7 @@ def assign(s, who):
             n = t.get('reviews', 0) + 1
             w = C['worktrees'] / f'wt-review-{k}-{n}'
             git('worktree', 'add', '--detach', w, t['commit'])
+            s.setdefault('folders', []).append(str(w))
             t.update(status='review', who=who, reviews=n, review_dir=str(w))
             log(f'{who} ({name_of(s, who)}) reviews {k}')
             return k, t
@@ -223,6 +381,7 @@ def assign(s, who):
             n = t['attempt'] + 1
             w, b = C['worktrees'] / f'wt-task-{k}-{n}', f'task-{k}-{n}'
             git('worktree', 'add', w, '-b', b, t.get('commit') or MAIN)
+            s.setdefault('folders', []).append(str(w))
             t.update(status='work', who=who, attempt=n, dir=str(w))
             log(f'{who} ({name_of(s, who)}) works on {k} in {w.name}')
             if t.get('rejected', 0) >= 2 and not t.get('plan'):
@@ -249,6 +408,7 @@ def show(who, k, t):
             print(t['plan'] + '\nStick to this plan; justify every departure in the commit message.')
         if rules:
             print('RULES ' + rules)
+        print(f"LONG RUNS: announce them first: {CMD} time {who} MINUTES 'what runs' (up to {C['max_extension_minutes']})")
         print(f'THEN commit, then: {CMD} submit {who}')
     else:
         print(f"REVIEW {k}\nFOLDER {t['review_dir']}\nDIFF git diff {MAIN}...{t['commit']}\nBRIEF WAS {TASKS[k]['brief']}")
@@ -1073,7 +1233,7 @@ def big(name='', value='yes'):
     print('ok')
 
 
-COMMANDS = dict(big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
+COMMANDS = dict(time=extend, watchdog=watchdog, big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
                 name=set_name, ask=ask, answer=answer, answers=read_answers,
                 propose=propose, vote=vote, drop=drop,
                 message=message, post=post, done=done_talk, help=ask, report=report, history=history, roadmap=roadmap)

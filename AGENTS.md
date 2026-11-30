@@ -23,8 +23,10 @@ always append it: `next ID`. Never get a second one.
 5. After `submit`, `accept`, `reject` or an error: follow the instruction, then back to 1.
 6. Stop only on END.
 
-On long work run `ping ID` at least every 15 minutes, otherwise the task is handed to someone else
-after 30 minutes (your uncommitted work is saved to a branch first).
+Before long runs say how long you need: `time ID MINUTES 'what is running'` (up to 180). Otherwise run
+`ping ID` now and then. After 45 minutes of silence the dispatcher checks for running processes in your
+folder, then asks you; without an answer within 15 minutes the task goes to someone else (your
+uncommitted work is saved to a branch first).
 
 **Tests with code:** if the dispatcher is set up for it, `submit` refuses code changes without a test change. Add a
 test that fails before and passes after. Only if no sensible test exists, write `NO-TEST: <reason>` (20+ characters) in the commit.

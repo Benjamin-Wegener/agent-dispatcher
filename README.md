@@ -39,9 +39,11 @@ task is done, or get stuck silently. agent-dispatcher fixes this with a few hard
 - **Nobody merges their own work.** Another agent reviews the full diff. `accept` merges onto the
   current main in a scratch tree, runs your test commands, and fast-forwards main only if everything
   is green. One merge test at a time, retried automatically if main moved.
-- **Leases instead of trust.** An agent that goes quiet for 30 minutes loses its task. Its
-  uncommitted work is snapshotted to a branch (without touching its folder) and the next agent
-  continues from there. An agent still editing files counts as alive.
+- **Leases instead of trust.** After 45 minutes of silence the dispatcher checks before it takes a
+  task away: a time request by the agent or processes still running in its folder keep it. Otherwise
+  it asks, and without an answer within 15 minutes the task is handed over. Uncommitted work is
+  snapshotted to a branch (without touching the folder) and the next agent continues from there. An
+  agent still editing files counts as alive.
 - **Rejections with a limit.** After four rejections a task halts and waits for you instead of
   burning tokens in circles. Merge conflicts are sent back without counting as a rejection.
 - **Agents never idle.** No task free? The agent becomes a reviewer, answers another agent's
@@ -109,7 +111,12 @@ The main checkout (`repo`) must be clean and on the `main` branch: `accept` fast
 | `tasks` | `tasks.json` | task list |
 | `log` | `dispatcher-log.md` | human-readable event log |
 | `max_agents` | 12 | agents beyond this get `END` |
-| `lease_seconds` | 1800 | silence after which a task is handed over |
+| `lease_seconds` | 2700 | silence after which the dispatcher starts checking on an agent |
+| `ask_seconds` | 900 | time to answer the automatic question before the task is handed over |
+| `max_silent_seconds` | 10800 | after this much silence, running processes no longer keep a task |
+| `max_extension_minutes` | 180 | longest time an agent can request with `time` |
+| `watchdog_cleanup` | `true` | `watchdog` stops leftover runs in outdated task folders |
+| `cleanup_grace_seconds` | 600 | how long an outdated folder may finish first |
 | `wait_seconds` | 90 | how long `next` keeps looking before saying `WAIT` |
 | `max_rejections` | 4 | rejections before a task halts |
 | `tests` | `[]` | commands run on the merged tree: `{"run": ..., "cwd": ..., "optional": bool}` |
@@ -151,6 +158,8 @@ ticket for a capable stranger: what is wrong, what done looks like, how it is te
 | `accept ID` | reviewer | merge, test, fast-forward main if green |
 | `reject ID 'reason'` | reviewer | send back with a reason |
 | `ping ID` | agent | keep the lease alive, shows new answers |
+| `time ID MINUTES 'what runs'` | agent | keep the task for a long silent run |
+| `watchdog` | scheduler | check leases and clean up leftover runs, see below |
 | `ask ID 'question'` | agent | ask idle agents for help |
 | `answer ID NR 'text'` | helper | answer question NR |
 | `answers ID` | agent | show all answers to my questions |
@@ -169,6 +178,25 @@ ticket for a capable stranger: what is wrong, what done looks like, how it is te
 | `status` | you | tasks, owners, open proposals, active agents with model names |
 
 Create a file named `STOP` in the state directory to make every agent end on its next `next`.
+
+## Watchdog
+
+Leases are only checked when somebody calls the dispatcher. If all agents stop, nothing happens, so let
+your system call `watchdog` every 5 minutes. With cron:
+
+```
+*/5 * * * * python3 -I /path/to/agent-dispatcher/dispatcher.py watchdog
+```
+
+On macOS use a LaunchAgent with `StartInterval` 300 and these `ProgramArguments`: `/path/to/python3`,
+`-I`, `/path/to/agent-dispatcher/dispatcher.py`, `watchdog`. Make sure the scheduler's `PATH` finds `git`.
+
+With `watchdog_cleanup` (on by default) it also **stops processes**: test, build and measurement runs
+(shell scripts and `-c` commands, `make`, `xargs`, compilers, `test_*` programs, binaries from the folder,
+Python running a file there, and their children) whose working directory is in a task or review folder that
+this dispatcher created and nobody owns any more, after a grace period. Shells without a script, app
+bundles and everything outside those folders are left alone. Set it to `false` to only check leases.
+The watchdog cannot wake an agent that has stopped: it only frees the task for the next `next`.
 
 ## Proposals
 
