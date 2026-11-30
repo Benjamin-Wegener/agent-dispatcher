@@ -216,6 +216,10 @@ so any number of agents can call the dispatcher at the same time.
 
 Python 3.8+, git 2.20+, a POSIX system (uses `fcntl`). Agents need a shell.
 
+## Used by
+
+[A Game With Roads in the Sky](https://github.com/Benjamin-Wegener/a-game-with-roads-in-the-sky), a test game for [d3d9-hle](https://github.com/Benjamin-Wegener/d3d9-hle), was developed with this dispatcher.
+
 ## License
 
 MIT
