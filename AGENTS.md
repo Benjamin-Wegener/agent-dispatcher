@@ -65,6 +65,11 @@ that are new, testable, narrowly scoped and within the project rules. The majori
 decides, with at least `min_yes` (default 2) yes votes, or all of them if fewer are active. Accepted proposals
 become normal tasks right away; only the human can `drop` one.
 
+**Locked:** if the dispatcher says it is locked, change nothing. Tell the coordinator or the human.
+
+**Coordinator** (only if the human gave you that role): `coordinator ID` claims it. Free stale work with
+`release ID TASK`, never by editing `state.json`. `sign ID` only after you have checked what was changed and why.
+
 ## Rules for everyone
 
 - No push, no pull requests. Local commits only. Never merge into main yourself, only `accept` does.

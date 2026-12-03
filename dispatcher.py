@@ -9,7 +9,7 @@ Every agent, whatever harness or model it runs in, only gets one instruction:
 Local only: it never pushes. Merges happen only through `accept`, after the
 configured tests pass on the merged tree.
 """
-import contextlib, fcntl, fnmatch, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
+import contextlib, fcntl, fnmatch, hashlib, hmac, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +42,7 @@ def load_config():
     c.setdefault('env', {})
     c.setdefault('rules', [])
     c.setdefault('protected', [])
+    c.setdefault('sign', False)          # refuse to run if code, config, tasks or state were edited by hand
     c.setdefault('min_yes', 2)
     c.setdefault('council_after', 2)
     c.setdefault('council_size', 3)
@@ -94,13 +95,40 @@ def name_of(s, who):
     return s.get('names', {}).get(who, '?')
 
 
+LOCKED = ('dispatcher locked: %s was not written or signed by the dispatcher. Do not repair or change anything; '
+          'tell the coordinator or the human.')
+
+
+def _mac(data):
+    return hmac.new((C['state_dir'] / '.key').read_bytes(), data, hashlib.sha256).hexdigest()
+
+
+def _signed_code():
+    """Everything that decides how the dispatcher behaves: itself, the config and the task list."""
+    parts = [Path(__file__).resolve(), CONFIG, C['tasks']]
+    return b'\0'.join(p.read_bytes() if p.exists() else b'' for p in parts)
+
+
+def _signature_ok(name, data):
+    try:
+        return _mac(data) in (C['state_dir'] / name).read_text().split()
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def state():
     C['state_dir'].mkdir(parents=True, exist_ok=True)
     with open(C['state_dir'] / '.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         p = C['state_dir'] / 'state.json'
-        s = json.loads(p.read_text()) if p.exists() else {'agents': {}, 'tasks': {}}
+        raw = p.read_bytes() if p.exists() else b''
+        if C['sign']:
+            if not _signature_ok('code.sig', _signed_code()):
+                raise Error(LOCKED % 'the code, config or task list')
+            if not _signature_ok('state.sig', raw):
+                raise Error(LOCKED % 'state.json')
+        s = json.loads(raw) if raw else {'agents': {}, 'tasks': {}}
         update_proposals(s)
         for k in TASKS:
             s['tasks'].setdefault(k, dict(status='open', attempt=0, rejected=0))
@@ -114,7 +142,11 @@ def state():
         update_councils(s)
         yield s
         tmp = C['state_dir'] / 'state.tmp'
-        tmp.write_text(json.dumps(s, indent=1))
+        data = json.dumps(s, indent=1).encode()
+        tmp.write_bytes(data)
+        if C['sign']:
+            # new and old signature: stopping between the two steps does not lock the dispatcher
+            (C['state_dir'] / 'state.sig').write_text(_mac(data) + '\n' + _mac(raw) + '\n')
         os.replace(tmp, p)
 
 
@@ -1058,7 +1090,7 @@ def drop(nr, *reason):
     print('ok')
 
 
-QUIET = ('post', 'message', 'drop', 'status', 'report', 'history', 'roadmap')
+QUIET = ('sign', 'coordinator', 'post', 'message', 'drop', 'status', 'report', 'history', 'roadmap')
 
 
 def message(sender, to, *text):
@@ -1233,7 +1265,75 @@ def big(name='', value='yes'):
     print('ok')
 
 
-COMMANDS = dict(time=extend, watchdog=watchdog, big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
+def _coordinator():
+    p = C['state_dir'] / 'coordinator.json'
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def coordinator(who=None):
+    """Show, claim or renew the coordinator role. A silent coordinator can be replaced after one lease."""
+    C['state_dir'].mkdir(parents=True, exist_ok=True)
+    with open(C['state_dir'] / '.coordinator.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        c = _coordinator()
+        if not who:
+            print(f"coordinator: {c['id']}" if c else 'no coordinator')
+            return
+        if c and c['id'] != who and time.time() - c['seen'] < LEASE:
+            raise Error(f"{c['id']} is the coordinator")
+        (C['state_dir'] / 'coordinator.json').write_text(json.dumps({'id': who, 'seen': time.time()}))
+    if c.get('id') != who:
+        log(f"{who} is now coordinator (before: {c.get('id', 'nobody')})")
+    print(f'{who} is coordinator')
+
+
+def _require_coordinator(who):
+    if _coordinator().get('id') != who:
+        raise Error('only the coordinator may do this (claim the role with: coordinator ID)')
+    coordinator(who)
+
+
+def release(who, task=''):
+    """Coordinator: free a stale task or review, so nobody has to edit state.json by hand."""
+    _require_coordinator(who)
+    with state() as s:
+        t = s['tasks'].get(task)
+        if not t or t['status'] not in ('work', 'review'):
+            raise Error(f'{task or "TASK"} is not in work or review')
+        old = t.get('who')
+        if t['status'] == 'work':
+            hand_over(task, t)
+        t['status'] = 'open' if t['status'] == 'work' else 'ready'
+    log(f'{task}: released by coordinator {who} (was with {old})')
+    print(f'{task} released')
+
+
+def sign(who=None):
+    """Sign code, config, tasks and state after a checked change. The human runs it without an ID."""
+    if who:
+        _require_coordinator(who)
+    d = C['state_dir']
+    d.mkdir(parents=True, exist_ok=True)
+    key = d / '.key'
+    if not key.exists():
+        key.touch(mode=0o600)
+        key.write_bytes(secrets.token_bytes(32))
+    with open(d / '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = d / 'state.json'
+        if not p.exists():
+            p.write_text(json.dumps({'agents': {}, 'tasks': {}}))
+        json.loads(p.read_text())  # never sign broken JSON
+        (d / 'code.sig').write_text(_mac(_signed_code()) + '\n')
+        (d / 'state.sig').write_text(_mac(p.read_bytes()) + '\n')
+    log(f"signed by {who or 'human'}")
+    print('signed')
+
+
+COMMANDS = dict(sign=sign, release=release, coordinator=coordinator, time=extend, watchdog=watchdog, big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
                 name=set_name, ask=ask, answer=answer, answers=read_answers,
                 propose=propose, vote=vote, drop=drop,
                 message=message, post=post, done=done_talk, help=ask, report=report, history=history, roadmap=roadmap)
