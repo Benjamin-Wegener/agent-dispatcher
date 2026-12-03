@@ -2,6 +2,11 @@ config.json
 tasks.json
 state.json
 state.tmp
+.key
+code.sig
+state.sig
+coordinator.json
+.coordinator.lock
 .lock
 .merge
 STOP

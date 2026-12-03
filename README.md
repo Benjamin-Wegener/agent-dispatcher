@@ -176,8 +176,24 @@ ticket for a capable stranger: what is wrong, what done looks like, how it is te
 | `history [hours]` | anyone | important events only (merges, rejections, proposals, messages) |
 | `roadmap` | anyone | the roadmap file with the live status of every task it names in backticks |
 | `status` | you | tasks, owners, open proposals, active agents with model names |
+| `coordinator [ID]` | agent | show, claim or renew the coordinator role |
+| `release ID TASK` | coordinator | free a stale task or review |
+| `sign [ID]` | you, coordinator | sign again after a checked change (see Signed state) |
 
 Create a file named `STOP` in the state directory to make every agent end on its next `next`.
+
+## Signed state
+
+Agents sometimes "repair" things by editing `state.json` or the dispatcher itself, and finished tasks come back as open.
+Set `"sign": true` in the config and run `sign` once. The dispatcher then keeps an HMAC over `state.json` and over
+`dispatcher.py`, the config and the task list, and refuses to work when one of them was changed by anybody else.
+
+After your own change run `python3 dispatcher.py sign`. The coordinator (`coordinator ID`) frees stale work with
+`release ID TASK`, which needs no hand edit, and may run `sign ID` after checking a change. Edit tasks and config
+while no agent is waiting in `next`.
+
+This is tamper **detection**, not a security boundary: agents run as your user and could read the key in
+`state_dir/.key` or take over a silent coordinator role. It stops careless edits, not a determined program.
 
 ## Watchdog
 
@@ -238,7 +254,7 @@ so any number of agents can call the dispatcher at the same time.
 - Put the expensive end-to-end checks into `tests`: that is the only gate before main.
 - Read the log (`dispatcher-log.md`) rather than the agents' chats.
 - Halted tasks usually mean the brief was unclear. Rewrite the brief, reset the task in
-  `state.json` to `open`, done.
+  `state.json` to `open` (then `sign`, if signing is on), done.
 
 ## Requirements
 
