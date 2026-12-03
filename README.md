@@ -264,6 +264,9 @@ Python 3.8+, git 2.20+, a POSIX system (uses `fcntl`). Agents need a shell.
 
 [A Game With Roads in the Sky](https://github.com/Benjamin-Wegener/a-game-with-roads-in-the-sky), a test game for [d3d9-hle](https://github.com/Benjamin-Wegener/d3d9-hle), was developed with this dispatcher.
 
+So was most of d3d9-hle itself: about 230 agent sessions and 300 merged tasks in two weeks (as of 3 December 2026),
+with models from Anthropic, OpenAI, Google, Meta, Baidu, Alibaba, DeepSeek, NVIDIA and others working side by side.
+
 ## License
 
 MIT
