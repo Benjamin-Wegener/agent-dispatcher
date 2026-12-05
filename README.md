@@ -88,6 +88,7 @@ git clone https://github.com/Benjamin-Wegener/agent-dispatcher
 cd agent-dispatcher
 cp config.example.json config.json      # set "repo", "main" and your test commands
 cp tasks.example.json tasks.json        # write your own tasks
+python3 dispatcher.py sign             # required once, and after every change of yours
 python3 dispatcher.py status
 ```
 
@@ -185,8 +186,10 @@ Create a file named `STOP` in the state directory to make every agent end on its
 ## Signed state
 
 Agents sometimes "repair" things by editing `state.json` or the dispatcher itself, and finished tasks come back as open.
-Set `"sign": true` in the config and run `sign` once. The dispatcher then keeps an HMAC over `state.json` and over
-`dispatcher.py`, the config and the task list, and refuses to work when one of them was changed by anybody else.
+Signing is always on and cannot be switched off. Run `python3 dispatcher.py sign` once before the first start (and once
+after updating an older installation). The dispatcher keeps an HMAC over `state.json` and over `dispatcher.py`, the config
+and the task list, and refuses to work when one of them was changed by anybody else. A `sign` key left in an old config
+is ignored.
 
 After your own change run `python3 dispatcher.py sign`. The coordinator (`coordinator ID`) frees stale work with
 `release ID TASK`, which needs no hand edit, and may run `sign ID` after checking a change. Edit tasks and config
@@ -254,7 +257,7 @@ so any number of agents can call the dispatcher at the same time.
 - Put the expensive end-to-end checks into `tests`: that is the only gate before main.
 - Read the log (`dispatcher-log.md`) rather than the agents' chats.
 - Halted tasks usually mean the brief was unclear. Rewrite the brief, reset the task in
-  `state.json` to `open` (then `sign`, if signing is on), done.
+  `state.json` to `open` (then `sign`), done.
 
 ## Requirements
 
