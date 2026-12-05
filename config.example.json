@@ -15,7 +15,6 @@
   "council_after": 2,
   "council_size": 3,
   "test_timeout": 1200,
-  "sign": false,
   "env": {},
   "tests": [
     {"run": "make test", "cwd": "."},

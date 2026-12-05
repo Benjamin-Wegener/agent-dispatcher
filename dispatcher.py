@@ -42,7 +42,6 @@ def load_config():
     c.setdefault('env', {})
     c.setdefault('rules', [])
     c.setdefault('protected', [])
-    c.setdefault('sign', False)          # refuse to run if code, config, tasks or state were edited by hand
     c.setdefault('min_yes', 2)
     c.setdefault('council_after', 2)
     c.setdefault('council_size', 3)
@@ -123,11 +122,13 @@ def state():
         fcntl.flock(lock, fcntl.LOCK_EX)
         p = C['state_dir'] / 'state.json'
         raw = p.read_bytes() if p.exists() else b''
-        if C['sign']:
-            if not _signature_ok('code.sig', _signed_code()):
-                raise Error(LOCKED % 'the code, config or task list')
-            if not _signature_ok('state.sig', raw):
-                raise Error(LOCKED % 'state.json')
+        # Signing is mandatory: no config key turns it off.
+        if not (C['state_dir'] / '.key').exists():
+            raise Error('dispatcher not signed yet. The human checks the config and tasks and runs `sign` once.')
+        if not _signature_ok('code.sig', _signed_code()):
+            raise Error(LOCKED % 'the code, config or task list')
+        if not _signature_ok('state.sig', raw):
+            raise Error(LOCKED % 'state.json')
         s = json.loads(raw) if raw else {'agents': {}, 'tasks': {}}
         update_proposals(s)
         for k in TASKS:
@@ -144,9 +145,8 @@ def state():
         tmp = C['state_dir'] / 'state.tmp'
         data = json.dumps(s, indent=1).encode()
         tmp.write_bytes(data)
-        if C['sign']:
-            # new and old signature: stopping between the two steps does not lock the dispatcher
-            (C['state_dir'] / 'state.sig').write_text(_mac(data) + '\n' + _mac(raw) + '\n')
+        # new and old signature: stopping between the two steps does not lock the dispatcher
+        (C['state_dir'] / 'state.sig').write_text(_mac(data) + '\n' + _mac(raw) + '\n')
         os.replace(tmp, p)
 
 
