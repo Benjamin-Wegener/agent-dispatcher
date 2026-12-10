@@ -463,11 +463,15 @@ def next_(who=None):
             if who:
                 heartbeat(s, who)
             else:
+                # Bare `next` mints an identity but assigns nothing: handing a task to an ID
+                # the caller never saw strands the task on a phantom agent. Re-run with the ID.
                 if sum(time.time() - x < LEASE for x in s['agents'].values()) >= MAX:
                     print('END: enough agents active, change nothing')
                     return
                 who = secrets.token_hex(3)
                 s['agents'][who] = time.time()
+                print(f"ID {who}\nRun again with your ID to get work: {CMD} next {who}", flush=True)
+                return
             if who not in s.get('names', {}) and not told:
                 print(f"NAME: report your model name once (what you are called or who trained you, e.g. 'Claude Opus 5.5' or 'GPT-5'): "
                       f"{CMD} name {who} 'model name'. Your ID stays {who}.", flush=True)
