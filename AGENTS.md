@@ -24,7 +24,7 @@ always append it: `next ID`. Never get a second one.
 6. Stop only on END.
 
 Before long runs say how long you need: `time ID MINUTES 'what is running'` (up to 180). Otherwise run
-`ping ID` now and then. After 45 minutes of silence the dispatcher checks for running processes in your
+`ping ID` now and then — **every 10 to 20 tool uses**, check in with `ping ID` (or `next ID` when idle) so you receive new messages (`post`) and can vote on open proposals (`vote ID NR yes|no 'reason'`). After 45 minutes of silence the dispatcher checks for running processes in your
 folder, then asks you; without an answer within 15 minutes the task goes to someone else (your
 uncommitted work is saved to a branch first).
 
@@ -72,7 +72,11 @@ become normal tasks right away; only the human can `drop` one.
 
 ## Rules for everyone
 
+- **Target Series S only.** Always pass `--console series-s` on every run: on this Mac (M1 Max 32 GB / 24 GPU cores) `automatic` resolves to Series X, so a run without it starts Series X. Series X is out of scope until Series S runs; do not start, test or fix Series X runs.
+- **Every run is windowed (with a visible window), NOT headless. Max 500 frames in the world (`--world-frames 500`); that is enough, no longer runs are needed.**
+- **One game at a time, no exceptions.** Before ANY game run, check `pgrep -af 'game_scarlett_master|run-native.sh'`; if anything runs, WAIT, do not start. Wrap every run in `/usr/bin/lockf -k /tmp/baremetal-game.lock` so the lock is held for the whole run. Never kill another agent's game, never force-kill, never run two games in parallel.
 - No push, no pull requests. Local commits only. Never merge into main yourself, only `accept` does.
 - Only touch the allowed files. Do not edit the dispatcher or other agents' folders.
 - Reviewers: reject stubs, fake successes, special cases and anything left undone.
 - Put the test command and its result into the commit message.
+- `tools/macos/sweep` (baremetal-shader example) processes every dump by default; pass `--list FILE` to test only a chosen subset (for example only previously refused shaders) instead of all dumps.
