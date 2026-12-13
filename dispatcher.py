@@ -707,9 +707,16 @@ def _accept(who, rnd='1'):
 
 
 def ping(who):
+    pending_votes = []
     with state() as s:
         heartbeat(s, who)
+        for p in s.get('proposals', []):
+            if p['status'] == 'voting' and p['from'] != who and who not in p['yes'] + p['no']:
+                pending_votes.append(p)
     print('ok')
+    for p in pending_votes:
+        print(f"OPEN VOTE #{p['nr']} ({p['name']}): {p['brief']}")
+        print(f"  vote: {CMD} vote {who} {p['nr']} yes|no 'reason'")
     read_answers(who, only_new=True)
 
 
