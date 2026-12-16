@@ -399,7 +399,8 @@ def assign(s, who):
             return k, t
     tasks = s['tasks']
     for k, t in tasks.items():
-        if t['status'] == 'ready' and t.get('author') != who:
+        if t['status'] == 'ready' and t.get('author') != who \
+                and (not (TASKS.get(k, {}).get('review_gate') or t.get('review_gate')) or t.get('review_approved')):
             n = t.get('reviews', 0) + 1
             w = C['worktrees'] / f'wt-review-{k}-{n}'
             git('worktree', 'add', '--detach', w, t['commit'])
@@ -540,7 +541,7 @@ def submit(who):
         c = git('rev-parse', 'HEAD', where=t['dir'])
         check_files(k, c)
         check_tests(k, c)
-        t.update(status='ready', commit=c, author=who)
+        t.update(status='ready', commit=c, author=who, review_approved=False)
         log(f'READY {c[:9]} {k} from {who} ({name_of(s, who)})')
     print(f'SUBMITTED. Now: next {who}')
 
@@ -734,8 +735,9 @@ def council_needed(s, k, t):
     after = C['council_after']
     if t.get('plan'):
         return False
+    dual = TASKS.get(k, {}).get('dual') or t.get('dual')
     big = TASKS.get(k, {}).get('big') or t.get('big')
-    if not big and (not after or t.get('rejected', 0) < after):
+    if not dual and not big and (not after or t.get('rejected', 0) < after):
         return False
     return t.get('council') is not None or active_count(s) >= 2
 
@@ -813,9 +815,10 @@ def assign_council(s, who):
                 and council_needed(s, k, t):
             c = t.get('council')
             if c is None:
-                c = t['council'] = dict(start=time.time(), members=[], round=1, posts=[], done=False,
-                                        size=min(C['council_size'], max(2, active_count(s))))
-                log(f"COUNCIL {k} opened ({t.get('rejected', 0)} rejections, {c['size']} seats)")
+                is_dual = TASKS.get(k, {}).get('dual') or t.get('dual')
+                seats = 2 if is_dual else min(C['council_size'], max(2, active_count(s)))
+                c = t['council'] = dict(start=time.time(), members=[], round=1, posts=[], done=False, size=seats)
+                log(f"COUNCIL {k} opened ({t.get('rejected', 0)} rejections, {c['size']} seats{' [dual]' if is_dual else ''})")
             if c['round'] == 1 and who not in c['members'] and len(c['members']) < c['size']:
                 c['members'].append(who)
                 log(f'{who} ({name_of(s, who)}) joins council {k}')
@@ -1307,6 +1310,18 @@ def _require_coordinator(who):
     coordinator(who)
 
 
+def approve_review(who, task=''):
+    """Coordinator: approve a review-gated task so the next reviewer can pick it up."""
+    _require_coordinator(who)
+    with state() as s:
+        t = s['tasks'].get(task)
+        if not t or t['status'] != 'ready':
+            raise Error(f'{task or "TASK"} is not waiting in ready')
+        t['review_approved'] = True
+    log(f'{task}: review approved by coordinator {who}')
+    print(f'{task} review approved')
+
+
 def release(who, task=''):
     """Coordinator: free a stale task or review, so nobody has to edit state.json by hand."""
     _require_coordinator(who)
@@ -1344,7 +1359,7 @@ def sign(who=None):
     print('signed')
 
 
-COMMANDS = dict(sign=sign, release=release, coordinator=coordinator, time=extend, watchdog=watchdog, big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
+COMMANDS = dict(sign=sign, release=release, approve_review=approve_review, coordinator=coordinator, time=extend, watchdog=watchdog, big=big, council=council, next=next_, submit=submit, reject=reject, accept=accept, ping=ping, status=status,
                 name=set_name, ask=ask, answer=answer, answers=read_answers,
                 propose=propose, vote=vote, drop=drop,
                 message=message, post=post, done=done_talk, help=ask, report=report, history=history, roadmap=roadmap)
